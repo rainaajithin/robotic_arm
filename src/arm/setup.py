@@ -27,7 +27,7 @@ setup(
         ),
         (
             os.path.join('share', package_name, 'launch'),
-            glob('launch/*')
+            glob('launch/*.py')
         ),
     ],
     install_requires=['setuptools'],
