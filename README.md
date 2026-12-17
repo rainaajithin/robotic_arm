@@ -1,4 +1,4 @@
-# Robotic Arm Workspace — Quick README
+# Robotic Arm Workspace 
 
 This workspace is for a **4-DOF robotic arm** in **ROS 2 Jazzy** with **Gazebo Harmonic**, **ros2_control**, **MoveIt 2**, pick-and-place tasks, and keyboard teleoperation.
 

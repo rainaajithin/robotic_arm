@@ -187,4 +187,3 @@ ros2 action send_goal /arm_controller/follow_joint_trajectory \
    points: [{positions: [0,0.3,0.5,0], time_from_start: {sec: 3}}]}}"
 ```
 
-Full details: `DOCUMENTATION.md`.
