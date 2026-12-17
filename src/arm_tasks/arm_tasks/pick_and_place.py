@@ -5,24 +5,30 @@ Arm model (found from measured poses; reproduces them exactly):
   joint_1 turns the arm left/right
   joint_2, joint_3 set the wrist position (upper arm 0.30 m, forearm 0.20 m,
       shoulder 0.15 m above the base) and also decide the gripper tilt
-  joint_4 rolls the gripper about its own axis. At 0 the fingers open
-      sideways (across the arm's direction), so they straddle the cube.
+  joint_4 rolls the gripper about its own axis. At 0 the fingers are expected
+      to open sideways (across the arm's direction), so they straddle the cube.
 
-Usage:
-  # Jog by hand once and note the correction it prints:
-  ros2 run arm_tasks pick_and_place --ros-args -p jog:=true
-
-  # Then run automatically with that correction:
-  ros2 run arm_tasks pick_and_place --ros-args -p dx:=0.03 -p dy:=0.0 -p dz:=0.0
+Usage (cube/place positions are finger x y in base_link, metres):
+  ros2 run arm_tasks pick_and_place                       # defaults below
+  ros2 run arm_tasks pick_and_place --cube 0.30 0.08      # cube elsewhere
+  ros2 run arm_tasks pick_and_place --cube 0.30 0.08 --move-cube
+        # --move-cube first teleports the Gazebo cube to that spot
+  ros2 run arm_tasks pick_and_place --check-reach         # offline, no motion
+  ros2 run arm_tasks pick_and_place --batch               # all TEST_POSITIONS
+  ros2 run arm_tasks pick_and_place --batch --align-roll  # also roll gripper
 """
 
+import argparse
 import math
+import subprocess
+import sys
 import threading
 import time
 
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.utilities import remove_ros_args
 from pymoveit2 import MoveIt2
 
 from control_msgs.action import FollowJointTrajectory
@@ -54,20 +60,61 @@ FOREARM = 0.20
 SHOULDER_HEIGHT = 0.15
 
 # Roll of the gripper. 0 = fingers open across the arm direction.
+# If the fingers end up on the front/back of the cube instead of its sides,
+# try math.pi / 2 or -math.pi / 2.
 JOINT_4 = 0.0
+
+# When the arm turns by joint_1 the fingers turn with it, but the cube does
+# not. With --align-roll, joint_4 adds ROLL_SIGN * joint_1 to cancel that, so
+# the fingers stay parallel to the cube faces. Flip ROLL_SIGN to +1.0 if the
+# fingers rotate the wrong way.
+ALIGN_ROLL = False
+ROLL_SIGN = -1.0
 
 # Distance from the wrist link origin to the fingers, along the gripper axis.
 FINGER_OFFSET = 0.05
 
-# Where the fingers should be (finger-origin x, y), in base_link.
+# Default positions (finger x, y in base_link).
 CUBE_XY = (0.35, 0.0)
 PLACE_XY = (0.30, 0.18)
 
 # Finger-origin heights: high above the cube, then down to the grasp height.
 DESCENT_STEPS = [0.16, 0.12, 0.085, 0.05]
 
-# Time the gripper takes to open/close (seconds).
+# Positions used by --batch. Start on the arm's centre line (y = 0), then try
+# sideways positions. Keep them away from PLACE_XY.
+TEST_POSITIONS = [
+    (0.35, 0.00),
+    (0.30, 0.00),
+    (0.40, 0.00),
+    (0.35, 0.06),
+    (0.35, -0.06),
+    (0.32, 0.10),
+    (0.32, -0.10),
+]
+
+# Time the gripper takes to open (seconds), and to close. Closing is slower
+# so the fingers press on the cube gently instead of knocking it.
 GRIPPER_MOVE_TIME = 2
+GRIPPER_CLOSE_TIME = 4
+
+# Manual aids, both off for a fully automatic run (flags --jog / --confirm).
+JOG_ENABLED = False              # True = nudge fingers by hand before closing
+CONFIRM_BEFORE_CLOSE = False     # True = wait for Enter before closing
+
+# After closing, fingers that stopped at (or below) GRIPPER_CLOSED + this
+# margin closed on nothing, so the lift is aborted.
+GRASP_DETECT_MARGIN = 0.002
+
+# --------------------------------------------------
+# GAZEBO CUBE TELEPORT (used by --move-cube and --batch)
+# --------------------------------------------------
+
+GZ_COMMAND = "gz"               # use "ign" for Gazebo Fortress / Citadel
+GZ_WORLD = "empty"            # world name (see the Entity Tree)
+GZ_CUBE_MODEL = "cube_big"          # cube model name (see the Entity Tree)
+CUBE_CENTER_Z = 0.025           # half of the 5 cm cube, if it rests on the ground
+BASE_IN_WORLD = (0.0, 0.0)      # base_link x, y in the Gazebo world frame
 
 
 # --------------------------------------------------
@@ -91,11 +138,19 @@ def wrist_ik(x, y, z):
     delta = math.atan2(
         FOREARM * math.sin(q3), UPPER_ARM + FOREARM * math.cos(q3)
     )
-    return [q1, psi - delta, q3, JOINT_4]
+
+    q4 = JOINT_4
+    if ALIGN_ROLL:
+        q4 += ROLL_SIGN * q1
+    return [q1, psi - delta, q3, q4]
 
 
 def finger_ik(x, y, z):
-    """Joint values that put the fingers (not the wrist) at (x, y, z)."""
+    """Joint values that put the fingers (not the wrist) at (x, y, z).
+
+    The gripper points along the direction set by joint_1, 2 and 3, so the
+    wrist is moved back from the target by FINGER_OFFSET along that axis.
+    """
     wx, wy, wz = x, y, z
     joints = None
     for _ in range(20):
@@ -105,6 +160,50 @@ def finger_ik(x, y, z):
         wy = y - FINGER_OFFSET * math.sin(pitch) * math.sin(joints[0])
         wz = z - FINGER_OFFSET * math.cos(pitch)
     return joints, (wx, wy, wz)
+
+
+def check_reachable(xy):
+    """Raise ValueError if any descent height at xy is out of reach."""
+    for z in DESCENT_STEPS:
+        finger_ik(xy[0], xy[1], z)
+
+
+def check_reach_report():
+    """Offline check: which (x, y) can the arm reach at every descent height?
+
+    Prints the joint values at the grasp height so they can be compared with
+    the joint limits in the URDF.
+    """
+    xs = [round(0.15 + 0.05 * i, 2) for i in range(8)]       # 0.15 .. 0.50
+    ys = [round(-0.25 + 0.05 * i, 2) for i in range(11)]     # -0.25 .. 0.25
+
+    print("\nReachability at all descent heights "
+          f"{DESCENT_STEPS} (x down, y across):")
+    print("  x\\y  " + " ".join(f"{y:6.2f}" for y in ys))
+    rows = []
+    for x in xs:
+        cells = []
+        for y in ys:
+            try:
+                check_reachable((x, y))
+                joints, wrist = finger_ik(x, y, DESCENT_STEPS[-1])
+                rows.append((x, y, joints, wrist))
+                cells.append("    OK")
+            except ValueError:
+                cells.append("    --")
+        print(f"  {x:4.2f} " + " ".join(cells))
+
+    print("\nJoint values at the grasp height "
+          f"z={DESCENT_STEPS[-1]} (degrees; compare with the URDF limits):")
+    print("    x      y      q1      q2      q3      q4   wrist_z")
+    for x, y, j, w in rows:
+        print(
+            f"  {x:4.2f}  {y:5.2f}  "
+            + "  ".join(f"{math.degrees(v):6.1f}" for v in j)
+            + f"   {w[2]:6.3f}"
+        )
+    print("\nOK = geometrically reachable. It does NOT check joint limits or "
+          "collisions, so also compare the joint columns with the URDF.\n")
 
 
 # --------------------------------------------------
@@ -137,7 +236,7 @@ class Gripper:
             time.sleep(0.02)
         return future.result()
 
-    def move(self, target, description):
+    def move(self, target, description, duration=GRIPPER_MOVE_TIME):
         log = self.node.get_logger()
         log.info(f"{description}: target positions {target}")
 
@@ -146,7 +245,7 @@ class Gripper:
 
         point = JointTrajectoryPoint()
         point.positions = list(target)
-        point.time_from_start.sec = GRIPPER_MOVE_TIME
+        point.time_from_start.sec = int(duration)
 
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = GRIPPER_JOINT_NAMES
@@ -160,7 +259,7 @@ class Gripper:
 
         result = self._wait(
             goal_handle.get_result_async(),
-            GRIPPER_MOVE_TIME + 10.0,
+            duration + 10.0,
             "gripper result",
         )
         if result.result.error_code != 0:
@@ -176,13 +275,69 @@ class Gripper:
         self.move(GRIPPER_OPEN, "Opening gripper")
 
     def close(self):
-        self.move(GRIPPER_CLOSED, "Closing gripper")
-        # Stopping near the cube's half-width means they are gripping it.
-        # Reaching GRIPPER_CLOSED means they closed on nothing.
-        self.node.get_logger().info(
+        """Close on the cube. Returns True if something is held between the
+        fingers, False if they closed fully (missed the cube)."""
+        log = self.node.get_logger()
+        try:
+            self.move(GRIPPER_CLOSED, "Closing gripper", GRIPPER_CLOSE_TIME)
+        except RuntimeError as error:
+            # A blocked finger can make the controller report a tolerance
+            # error even though it is pressing on the cube; judge by position.
+            log.warn(f"Gripper reported: {error}")
+
+        time.sleep(1.0)
+        log.info(
             f"Finger positions after close: {self.finger_positions} "
             f"(commanded {GRIPPER_CLOSED})"
         )
+
+        positions = [
+            self.finger_positions.get(name) for name in GRIPPER_JOINT_NAMES
+        ]
+        if any(p is None for p in positions):
+            log.warn("No finger positions on /joint_states; cannot verify grasp")
+            return True
+
+        held = any(
+            p > c + GRASP_DETECT_MARGIN
+            for p, c in zip(positions, GRIPPER_CLOSED)
+        )
+        return held
+
+
+# --------------------------------------------------
+# GAZEBO HELPER
+# --------------------------------------------------
+
+def teleport_cube(node, xy, world=GZ_WORLD, model=GZ_CUBE_MODEL):
+    """Put the Gazebo cube at base_link position xy (upright, yaw 0)."""
+    wx = xy[0] + BASE_IN_WORLD[0]
+    wy = xy[1] + BASE_IN_WORLD[1]
+    request = (
+        f'name: "{model}", '
+        f"position: {{x: {wx}, y: {wy}, z: {CUBE_CENTER_Z}}}, "
+        "orientation: {x: 0, y: 0, z: 0, w: 1}"
+    )
+    command = [
+        GZ_COMMAND, "service", "-s", f"/world/{world}/set_pose",
+        "--reqtype", "gz.msgs.Pose",
+        "--reptype", "gz.msgs.Boolean",
+        "--timeout", "3000",
+        "--req", request,
+    ]
+    node.get_logger().info(f"Moving cube to ({xy[0]:.3f}, {xy[1]:.3f})")
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Could not run '{GZ_COMMAND}': {error}")
+
+    if done.returncode != 0 or "true" not in done.stdout.lower():
+        raise RuntimeError(
+            "Could not move the cube. Check the world and model names "
+            f"({world}/{model}) and that the world has the UserCommands "
+            f"plugin. Output: {done.stdout.strip()} {done.stderr.strip()}"
+        )
+    time.sleep(1.0)   # let the cube settle
 
 
 # --------------------------------------------------
@@ -209,104 +364,153 @@ def move_fingers_to(node, arm, x, y, z, description):
     move_to_joints(node, arm, joints, description)
 
 
-def lower(node, arm, xy, label, steps=None):
-    for z in (steps or DESCENT_STEPS):
-        move_fingers_to(node, arm, xy[0], xy[1], z, f"{label}: z={z:.3f}")
+def lower(node, arm, xy, label):
+    for z in DESCENT_STEPS:
+        move_fingers_to(node, arm, xy[0], xy[1], z, f"{label}: z={z}")
 
 
 def raise_up(node, arm, xy, label):
     for z in reversed(DESCENT_STEPS):
-        move_fingers_to(node, arm, xy[0], xy[1], z, f"{label}: z={z:.3f}")
+        move_fingers_to(node, arm, xy[0], xy[1], z, f"{label}: z={z}")
 
 
 # --------------------------------------------------
 # MAIN PICK-AND-PLACE TASK
 # --------------------------------------------------
 
-def jog_by_hand(node, arm, start_xy):
-    """Move the fingers by typed offsets until the cube is between them."""
-    x, y, z = start_xy[0], start_xy[1], DESCENT_STEPS[-1]
-    print(
-        "\nJog the fingers until the cube is BETWEEN them.\n"
-        "Type 'dx dy dz' in metres (e.g. '0.03 0 0' moves outward 3 cm,\n"
-        "'0 0.01 0' moves left 1 cm, '0 0 -0.01' moves down 1 cm).\n"
-        "Press Enter with no input when the cube is between the fingers.\n"
-    )
-    while True:
-        line = input("jog> ").strip()
-        if not line:
-            break
-        try:
-            jx, jy, jz = (float(v) for v in line.split())
-            move_fingers_to(node, arm, x + jx, y + jy, z + jz, f"Jog {line}")
-            x, y, z = x + jx, y + jy, z + jz
-        except Exception as error:
-            print(f"Could not jog: {error}")
-    return x, y, z
-
-
-def pick_and_place(node, arm, gripper):
-    node.declare_parameter("cube_x", CUBE_XY[0])
-    node.declare_parameter("cube_y", CUBE_XY[1])
-    node.declare_parameter("jog", False)
-    node.declare_parameter("settle", 2.0)
-    # Grasp correction in metres (what the jog printed):
-    #   dx + = away from the base, dy + = left, dz + = up
-    node.declare_parameter("dx", 0.0)
-    node.declare_parameter("dy", 0.0)
-    node.declare_parameter("dz", 0.0)
-
-    cube_xy = (
-        node.get_parameter("cube_x").value,
-        node.get_parameter("cube_y").value,
-    )
-    dx = node.get_parameter("dx").value
-    dy = node.get_parameter("dy").value
-    dz = node.get_parameter("dz").value
-    log = node.get_logger()
+def pick_and_place(node, arm, gripper, cube_xy, place_xy):
+    # Refuse before moving anything if a position cannot be reached.
+    check_reachable(cube_xy)
+    check_reachable(place_xy)
 
     move_to_joints(node, arm, START_JOINTS, "Starting configuration")
     gripper.open()
 
-    if node.get_parameter("jog").value:
-        lower(node, arm, cube_xy, "Lower around cube")
-        x, y, z = jog_by_hand(node, arm, cube_xy)
-        dx, dy, dz = x - cube_xy[0], y - cube_xy[1], z - DESCENT_STEPS[-1]
-        pick_xy = (x, y)
-        log.info(
-            f"Grasp correction found. To repeat without jogging, run with: "
-            f"-p dx:={dx:.3f} -p dy:={dy:.3f} -p dz:={dz:.3f}"
+    lower(node, arm, cube_xy, "Lower around cube")
+
+    x, y, z = cube_xy[0], cube_xy[1], DESCENT_STEPS[-1]
+
+    if JOG_ENABLED:
+        print(
+            "\nJog the fingers until the cube is BETWEEN them.\n"
+            "Type 'dx dy dz' in metres (e.g. '0.03 0 0' moves outward 3 cm).\n"
+            "Press Enter with no input when done.\n"
         )
-    else:
-        pick_xy = (cube_xy[0] + dx, cube_xy[1] + dy)
-        steps = list(DESCENT_STEPS)
-        steps[-1] += dz
-        log.info(f"Grasp correction dx={dx}, dy={dy}, dz={dz}")
-        lower(node, arm, pick_xy, "Lower around cube", steps)
-        settle = node.get_parameter("settle").value
-        log.info(f"Settling for {settle:.1f} s")
-        time.sleep(settle)
+        while True:
+            line = input("jog> ").strip()
+            if not line:
+                break
+            try:
+                dx, dy, dz = (float(v) for v in line.split())
+                move_fingers_to(node, arm, x + dx, y + dy, z + dz, f"Jog {line}")
+                x, y, z = x + dx, y + dy, z + dz
+            except Exception as error:
+                print(f"Could not jog: {error}")
 
-    # The same x/y correction is applied to the place position.
-    place_xy = (PLACE_XY[0] + dx, PLACE_XY[1] + dy)
+    if CONFIRM_BEFORE_CLOSE:
+        input("Fingers on both sides of the cube? Press Enter to close...")
 
-    gripper.close()
+    off_x, off_y = x - cube_xy[0], y - cube_xy[1]
+    pick_xy = (x, y)
+    drop_xy = (place_xy[0] + off_x, place_xy[1] + off_y)
+
+    if not gripper.close():
+        gripper.open()
+        raise RuntimeError(
+            "Gripper closed fully: the cube is not between the fingers "
+            "(or GRIPPER_CLOSED is below the cube's half-width). Aborting lift."
+        )
+    node.get_logger().info("Cube is held between the fingers")
     time.sleep(1.0)
 
     raise_up(node, arm, pick_xy, "Lift cube")
     move_fingers_to(
-        node, arm, place_xy[0], place_xy[1], DESCENT_STEPS[0], "Carry to place"
+        node, arm, drop_xy[0], drop_xy[1], DESCENT_STEPS[0], "Carry to place"
     )
-    lower(node, arm, place_xy, "Lower cube")
+    lower(node, arm, drop_xy, "Lower cube")
 
     gripper.open()
     time.sleep(0.5)
 
-    raise_up(node, arm, place_xy, "Retract")
-    log.info("Pick-and-place sequence completed")
+    raise_up(node, arm, drop_xy, "Retract")
+    node.get_logger().info("Pick-and-place sequence completed")
+
+
+def run_batch(node, arm, gripper, place_xy, world, model):
+    """Try every position in TEST_POSITIONS and print a summary table."""
+    results = []
+    for xy in TEST_POSITIONS:
+        node.get_logger().info(f"===== Trial: cube at {xy} =====")
+        try:
+            check_reachable(xy)
+            move_to_joints(node, arm, START_JOINTS, "Home before trial")
+            gripper.open()
+            teleport_cube(node, xy, world, model)
+            pick_and_place(node, arm, gripper, xy, place_xy)
+            results.append((xy, "OK"))
+        except Exception as error:
+            node.get_logger().error(f"Trial failed at {xy}: {error}")
+            results.append((xy, f"FAILED: {error}"))
+            try:
+                gripper.open()
+            except Exception:
+                pass
+
+    passed = sum(1 for _, status in results if status == "OK")
+    print("\n==== Batch summary ====")
+    for xy, status in results:
+        print(f"  ({xy[0]:.2f}, {xy[1]:.2f})  {status}")
+    print(f"  {passed}/{len(results)} completed")
+    print("  'OK' means the grasp was detected and the sequence finished.\n"
+          "  Check in Gazebo that the cube really ended up at the place spot.\n")
+
+
+# --------------------------------------------------
+# ENTRY POINT
+# --------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Arm pick and place")
+    parser.add_argument("--cube", nargs=2, type=float, metavar=("X", "Y"),
+                        default=list(CUBE_XY),
+                        help="finger x y over the cube (base_link, metres)")
+    parser.add_argument("--place", nargs=2, type=float, metavar=("X", "Y"),
+                        default=list(PLACE_XY),
+                        help="finger x y where the cube is released")
+    parser.add_argument("--move-cube", action="store_true",
+                        help="teleport the Gazebo cube to --cube first")
+    parser.add_argument("--batch", action="store_true",
+                        help="run all TEST_POSITIONS and print a summary")
+    parser.add_argument("--check-reach", action="store_true",
+                        help="print which positions are reachable, then exit")
+    parser.add_argument("--align-roll", action="store_true",
+                        help="roll the gripper to cancel joint_1 rotation")
+    parser.add_argument("--jog", action="store_true",
+                        help="allow manual nudging before closing")
+    parser.add_argument("--confirm", action="store_true",
+                        help="wait for Enter before closing the gripper")
+    parser.add_argument("--world", default=GZ_WORLD)
+    parser.add_argument("--cube-model", default=GZ_CUBE_MODEL)
+    return parser.parse_args(argv)
 
 
 def main(args=None):
+    global ALIGN_ROLL, JOG_ENABLED, CONFIRM_BEFORE_CLOSE
+
+    argv = remove_ros_args(args if args is not None else sys.argv)[1:]
+    options = parse_args(argv)
+
+    ALIGN_ROLL = ALIGN_ROLL or options.align_roll
+    JOG_ENABLED = JOG_ENABLED or options.jog
+    CONFIRM_BEFORE_CLOSE = CONFIRM_BEFORE_CLOSE or options.confirm
+
+    if options.check_reach:
+        check_reach_report()
+        return
+
+    cube_xy = tuple(options.cube)
+    place_xy = tuple(options.place)
+
     rclpy.init(args=args)
 
     node = rclpy.create_node("pick_and_place")
@@ -330,7 +534,13 @@ def main(args=None):
 
         gripper = Gripper(node)
 
-        pick_and_place(node, arm, gripper)
+        if options.batch:
+            run_batch(node, arm, gripper, place_xy,
+                      options.world, options.cube_model)
+        else:
+            if options.move_cube:
+                teleport_cube(node, cube_xy, options.world, options.cube_model)
+            pick_and_place(node, arm, gripper, cube_xy, place_xy)
 
     except Exception as error:
         node.get_logger().error(f"Stopped: {error}")

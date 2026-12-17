@@ -1,0 +1,14 @@
+# Reference only (node currently uses built-in keys). Use this to document your team mapping.
+mode_toggle: "m"
+cartesian:
+  x_pos: "w"
+  x_neg: "s"
+  y_pos: "a"
+  y_neg: "d"
+  z_pos: "r"
+  z_neg: "f"
+joint:
+  select_1_to_9: "1..9"
+  inc: "u / o (fast)"
+  dec: "j / l (fast)"
+  prev_next: "[ / ]"
